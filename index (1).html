@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>فاصل الصوت</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#14181f; --panel:#1c222c; --line:#2b3340; --text:#e9edf2; --muted:#93a0b2;
+    --vocals:#ffb454; --music:#4cc9c0; --fx:#a89cff;
+  }
+  *{box-sizing:border-box}
+  html{background:var(--bg)}
+  body{margin:0;color:var(--text);font-family:"IBM Plex Sans Arabic",Tahoma,sans-serif;line-height:1.7;
+       padding:clamp(16px,4vw,48px) clamp(16px,4vw,32px)}
+  main{max-width:760px;margin:0 auto}
+  h1{font-size:clamp(28px,6vw,44px);line-height:1.25;margin:0 0 8px;font-weight:700}
+  .sub{color:var(--muted);margin:0 0 28px;max-width:56ch}
+
+  #drop{display:block;width:100%;border:2px dashed var(--line);background:var(--panel);color:var(--text);
+        border-radius:14px;padding:36px 20px;font:inherit;cursor:pointer;text-align:center}
+  #drop strong{display:block;font-size:20px;margin-bottom:4px}
+  #drop span{color:var(--muted);font-size:15px}
+  #drop:hover,#drop.over{border-color:var(--vocals)}
+  #drop:focus-visible,a.dl:focus-visible,audio:focus-visible{outline:3px solid var(--vocals);outline-offset:3px}
+
+  #status{min-height:28px;margin:14px 0;color:var(--muted)}
+  #status.err{color:#ff8a80}
+  #status.warn{color:var(--vocals)}
+
+  .stem{background:var(--panel);border:1px solid var(--line);border-inline-start:5px solid var(--c);
+        border-radius:10px;padding:16px 18px;margin-bottom:14px}
+  .head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
+  .head h2{margin:0;font-size:20px;color:var(--c)}
+  .head p{margin:0;color:var(--muted);font-size:14px}
+  canvas{display:block;width:100%;height:64px;margin:12px 0;direction:ltr}
+  .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  audio{flex:1;min-width:200px;height:40px}
+  a.dl{background:var(--c);color:#14181f;text-decoration:none;font-weight:600;padding:8px 18px;border-radius:8px}
+
+  .note{margin-top:26px;padding:16px 18px;border:1px solid var(--line);border-radius:10px;color:var(--muted);font-size:15px}
+  .note b{color:var(--text)}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>افصل الصوت عن الموسيقى والمؤثرات</h1>
+  <p class="sub">ارفع ملف صوتي ستيريو، وبيطلعلك ٣ مسارات منفصلة تسمعها وتنزلها. كل المعالجة بتصير داخل المتصفح، ولا ملف بينرفع لأي سيرفر.</p>
+
+  <button id="drop" type="button">
+    <strong>اضغط لاختيار ملف، أو اسحبه وارميه هون</strong>
+    <span>MP3 · WAV · M4A · OGG</span>
+  </button>
+  <input id="file" type="file" accept="audio/*" hidden>
+
+  <div id="status" role="status" aria-live="polite"></div>
+  <section id="results"></section>
+
+  <div class="note">
+    <b>ملاحظة مهمة:</b> هاي الطريقة تقريبية. بتعتمد على إنه صوت المغني غالباً بنص الستيريو، وإنه المؤثرات (صفير، تصفيق، رذاذ) بالترددات العالية.
+    لفصل دقيق فعلاً بتحتاج نموذج ذكاء اصطناعي مثل Demucs أو Spleeter شغال على سيرفر.
+  </div>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const STEMS = [
+  {id:'vocals', name:'صوت الشخص',  hint:'الوسط بين ١٥٠ و ٧٠٠٠ هرتز', color:'#ffb454'},
+  {id:'music',  name:'الموسيقى',   hint:'الجوانب + الجهير',            color:'#4cc9c0'},
+  {id:'fx',     name:'المؤثرات',   hint:'الترددات فوق ٧٠٠٠ هرتز',      color:'#a89cff'}
+];
+let urls = [];
+
+const drop = $('#drop'), input = $('#file');
+drop.addEventListener('click', () => input.click());
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', e => {
+  e.preventDefault(); drop.classList.remove('over');
+  if (e.dataTransfer.files[0]) run(e.dataTransfer.files[0]);
+});
+input.addEventListener('change', () => { if (input.files[0]) run(input.files[0]); });
+
+function setStatus(msg, cls = '') { const s = $('#status'); s.textContent = msg; s.className = cls; }
+
+/* فلتر Linkwitz-Riley من الدرجة الرابعة = فلترين Butterworth بالتسلسل */
+const LP = f => [['lowpass', f], ['lowpass', f]];
+const HP = f => [['highpass', f], ['highpass', f]];
+
+async function render(inputs, sr, n) {
+  const oc = new OfflineAudioContext(1, n, sr);
+  for (const { data, chain } of inputs) {
+    const b = oc.createBuffer(1, n, sr); b.copyToChannel(data, 0);
+    const src = oc.createBufferSource(); src.buffer = b;
+    let node = src;
+    for (const [type, f] of chain) {
+      const bq = oc.createBiquadFilter();
+      bq.type = type; bq.frequency.value = f; bq.Q.value = Math.SQRT1_2;
+      node.connect(bq); node = bq;
+    }
+    node.connect(oc.destination); src.start();
+  }
+  return (await oc.startRendering()).getChannelData(0);
+}
+
+function normalize(d) {
+  let peak = 0;
+  for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; }
+  if (peak > 0.0001) { const g = 0.9 / peak; for (let i = 0; i < d.length; i++) d[i] *= g; }
+  return d;
+}
+
+function toWav(data, sr) {
+  const b = new ArrayBuffer(44 + data.length * 2), v = new DataView(b);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + data.length * 2, true); w(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, data.length * 2, true);
+  for (let i = 0; i < data.length; i++) {
+    const s = Math.max(-1, Math.min(1, data[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([b], { type: 'audio/wav' });
+}
+
+function drawWave(cv, data, color) {
+  const dpr = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * dpr; cv.height = h * dpr;
+  const c = cv.getContext('2d'); c.scale(dpr, dpr); c.fillStyle = color;
+  const step = Math.max(1, Math.floor(data.length / w));
+  for (let x = 0; x < w; x++) {
+    let mx = 0;
+    for (let j = 0; j < step; j += Math.max(1, step >> 6)) {
+      const a = Math.abs(data[x * step + j] || 0); if (a > mx) mx = a;
+    }
+    const bh = Math.max(1, mx * h);
+    c.fillRect(x, (h - bh) / 2, 1, bh);
+  }
+}
+
+async function run(file) {
+  urls.forEach(URL.revokeObjectURL); urls = [];
+  $('#results').innerHTML = '';
+  setStatus('جاري قراءة الملف…');
+  try {
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const buf = await ac.decodeAudioData(await file.arrayBuffer());
+    ac.close();
+
+    const sr = buf.sampleRate, n = buf.length;
+    const L = buf.getChannelData(0);
+    const R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
+    const mid = new Float32Array(n), side = new Float32Array(n);
+    for (let i = 0; i < n; i++) { mid[i] = (L[i] + R[i]) / 2; side[i] = (L[i] - R[i]) / 2; }
+
+    setStatus('جاري الفصل…');
+    const out = {
+      vocals: await render([{ data: mid, chain: [...HP(150), ...LP(7000)] }], sr, n),
+      music:  await render([{ data: side, chain: LP(7000) }, { data: mid, chain: LP(150) }], sr, n),
+      fx:     await render([{ data: mid, chain: HP(7000) }, { data: side, chain: HP(7000) }], sr, n)
+    };
+
+    const box = $('#results');
+    for (const s of STEMS) {
+      const data = normalize(Float32Array.from(out[s.id]));
+      const url = URL.createObjectURL(toWav(data, sr)); urls.push(url);
+      const el = document.createElement('article');
+      el.className = 'stem'; el.style.setProperty('--c', s.color);
+      el.innerHTML = `
+        <div class="head"><h2>${s.name}</h2><p>${s.hint}</p></div>
+        <canvas aria-hidden="true"></canvas>
+        <div class="row">
+          <audio controls src="${url}"></audio>
+          <a class="dl" href="${url}" download="${s.id}.wav">تنزيل WAV</a>
+        </div>`;
+      box.appendChild(el);
+      drawWave(el.querySelector('canvas'), data, s.color);
+    }
+    if (buf.numberOfChannels < 2) setStatus('الملف مونو، فالفصل بين الصوت والموسيقى مش رح يكون واضح. جرّب ملف ستيريو.', 'warn');
+    else setStatus('خلص الفصل. كل مسار تم رفع مستواه ليكون مسموع.');
+  } catch (err) {
+    setStatus('ما قدرت أقرأ الملف. جرّب صيغة ثانية مثل MP3 أو WAV.', 'err');
+    console.error(err);
+  }
+}
+</script>
+</body>
+</html>
